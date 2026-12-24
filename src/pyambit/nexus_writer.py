@@ -263,7 +263,17 @@ def to_nexus(papp: ProtocolApplication, nx_root: nx.NXroot = None, hierarchy=Fal
                 if investigation.image_filename is not None:
                     note.file_name = investigation.image_filename
                 group["image"] = note
-        nx_root["{}/investigation".format(entry_id)] = nx.NXlink(investigation_id)
+        # Guarded like every other write in this function. One entry is
+        # written more than once by design: the HTS exporter calls to_nexus
+        # per endpoint_type (RAW, NORMALIZED, MEDIAN, AUC, FIRST_DOSE_2SD,
+        # ...) for the same ProtocolApplication, so those land as sibling
+        # NXprocess blocks in a single entry. Plain fields above simply take
+        # the same value again, but assigning an NXlink over an existing
+        # group raises `NeXusError: Cannot assign an NXlink to an existing
+        # group entry`, so the second endpoint_type aborted the write and
+        # left a partial file.
+        if "{}/investigation".format(entry_id) not in nx_root:
+            nx_root["{}/investigation".format(entry_id)] = nx.NXlink(investigation_id)
 
     # duration
     # program_name
@@ -290,7 +300,16 @@ def to_nexus(papp: ProtocolApplication, nx_root: nx.NXroot = None, hierarchy=Fal
             experiment_documentation["date"] = papp.updated
             # category = nx.NXgroup()
             # experiment_documentation["category"] = category
-            experiment_documentation["protocol"] = nx.NXcollection()
+            # Guarded like `docid` two lines above. One entry is written once
+            # per endpoint_type (RAW, NORMALIZED, MEDIAN, AUC, ...), so this
+            # runs again for a group that is already there and would be
+            # written identically. An in-memory NXroot silently replaces it;
+            # a file-backed one (nx.load(path, mode="a"), which is how
+            # fairification writes) raises `Cannot assign an NXgroup to an
+            # existing group entry`. The attrs below are then simply set to
+            # the same values again.
+            if "protocol" not in experiment_documentation:
+                experiment_documentation["protocol"] = nx.NXcollection()
             experiment_documentation["protocol"].attrs[
                 "topcategory"
             ] = papp.protocol.topcategory
@@ -414,9 +433,13 @@ def to_nexus(papp: ProtocolApplication, nx_root: nx.NXroot = None, hierarchy=Fal
         # study.json's fixture) recurses without terminating. Pre-existing
         # bug, reproduces on unmodified code; unrelated to but found during
         # NXraman work.
-        nx_root["{}/sample/substance".format(entry_id)] = nx.NXlink(
-            "/{}".format(substance_id)
-        )
+        # Idempotent for the same reason as the investigation link above:
+        # re-writing one entry (one endpoint_type per call) must not fail on
+        # a link that is already there and would be written identically.
+        if "{}/sample/substance".format(entry_id) not in nx_root:
+            nx_root["{}/sample/substance".format(entry_id)] = nx.NXlink(
+                "/{}".format(substance_id)
+            )
 
     nx_class_hints = {}
     nxraman = getattr(papp, "nxraman", None)

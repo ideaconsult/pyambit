@@ -9,6 +9,7 @@ import pytest
 # to_nexus is not added without this import
 from pyambit import nexus_writer  # noqa: F401
 from pyambit.datamodel import (
+    Citation,
     Company,
     EffectRecord,
     EffectResult,
@@ -390,3 +391,79 @@ def test_protocol_application_parameters_keep_slash_as_path_separator():
     assert entry["experiment_documentation"]["__input_file"].nxdata == (
         "workbook.xlsx"
     )
+
+
+@pytest.mark.parametrize("hierarchy", [False, True])
+def test_same_entry_written_once_per_endpoint_type(hierarchy):
+    """One ProtocolApplication written repeatedly must land in one entry.
+
+    The HTS exporter (fairification/tasks/processed2ambit.py) calls to_nexus
+    once per endpoint_type - RAW, NORMALIZED, MEDIAN, AUC, FIRST_DOSE_2SD,
+    FIRST_DOSE_3SD, MAX_EFFECT - for the same papp uuid, so those become
+    sibling NXprocess blocks inside a single entry. Every write in
+    ProtocolApplication.to_nexus is idempotent for that reason, except that
+    the investigation and sample/substance NXlinks were assigned
+    unconditionally: assigning an NXlink over an existing group raises
+    `NeXusError: Cannot assign an NXlink to an existing group entry`, so the
+    second endpoint_type aborted the write and left a partial .nxs - 16 MB of
+    one on the HARMLESS screens.
+    """
+    def _papp(endpointtype):
+        return ProtocolApplication(
+            uuid="22222222-2222-2222-2222-222222222222",
+            investigation_uuid="33333333-3333-3333-3333-333333333333",
+            assay_uuid="44444444-4444-4444-4444-444444444444",
+            protocol=Protocol(
+                topcategory="TOX",
+                category=EndpointCategory(code="ENM_0000068_SECTION"),
+                endpoint="Cell viability",
+                guideline=["in-house SOP"],
+            ),
+            effects=[
+                EffectRecord(
+                    endpoint="CTG",
+                    endpointtype=endpointtype,
+                    result=EffectResult(loValue=42.0, unit="%"),
+                    conditions={},
+                )
+            ],
+            citation=Citation(owner="Misvik", title="HTS", year=2025),
+            owner=SampleLink(
+                substance=Sample(uuid="SUBSTANCE-1"),
+                company=Company(name="HARMLESS"),
+            ),
+        )
+
+    substance = SubstanceRecord(
+        i5uuid="SUBSTANCE-1",
+        name="SUBSTANCE-1",
+        publicname="SUBSTANCE-1",
+        substanceType="CHEBI_51953",
+        ownerName="HARMLESS",
+        ownerUUID="11111111-1111-1111-1111-111111111111",
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "repeat.nxs")
+
+        # A FILE-BACKED root, as fairification/tasks/processed2ambit.py uses
+        # (`nx.load(product["data"], mode="a")`). This is not incidental: an
+        # in-memory NXroot silently replaces an existing group, so none of
+        # these repeated writes fail there and the bug is invisible. Only the
+        # HDF5-backed tree refuses, which is why the pipeline broke and a
+        # unit test on NXroot() did not.
+        with nx.load(path, mode="a") as nxroot:
+            for endpointtype in ("RAW", "NORMALIZED", "MEDIAN"):
+                substance.study = [_papp(endpointtype)]
+                # a fresh Substances per endpoint_type, as the exporter does
+                Substances(substance=[substance]).to_nexus(nxroot, hierarchy)
+
+        parser = Nexus2Ambit(domain="", index_only=True)
+        parser.parse(nx.nxload(path), "repeat.nxs")
+        parsed = parser.get_substances().substance
+
+    assert len(parsed) == 1
+    # one entry, not three: the uuid is the same papp
+    assert len(parsed[0].study) == 1
+    endpointtypes = {e.endpointtype for e in parsed[0].study[0].effects}
+    assert endpointtypes == {"RAW", "NORMALIZED", "MEDIAN"}

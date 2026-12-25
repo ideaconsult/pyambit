@@ -995,10 +995,11 @@ def test_replicate_axes_come_from_the_config_then_the_fallbacks():
     """The curated config names the wells; pyambit names the animals.
 
     The dose axis, the control, the cell type, the exposure time and the method are
-    all resolved through ``study_config``, which is generated from the jToxKit
-    configs. The replicate axis is resolved the same way - but those configs were
-    written for plate data and carry no per-animal identifier, so the animal names
-    are pyambit's own fallback rather than an edit to the generated JSON.
+    all resolved through ``study_config``; the replicate axis is resolved the same
+    way. The in vivo categories register the per-animal identifiers, the in vitro
+    ones do not, and the literal fallbacks cover a category that registers neither
+    - which is also what keeps a hand edit to the generated JSON from being load
+    bearing.
     """
     import pyambit.bmd as bmd_module
     import pyambit.study_config as sc
@@ -1009,14 +1010,19 @@ def test_replicate_axes_come_from_the_config_then_the_fallbacks():
     assert "replicate" in configured
     assert "biological replicate" in configured
     assert "technical replicate" in configured
-    # The configs have no animal identifier: that is the gap the fallback fills.
-    assert "mouse_id" not in configured
+    # An in vivo category registers the animal as a replicate index too.
+    assert "mouse_id" in configured
 
     resolved = bmd_module._replicate_axis_names(category)
     assert "REPLICATE" in resolved
     assert "BIOLOGICAL REPLICATE" in resolved
     assert "MOUSE_ID" in resolved
 
-    # A category the config knows nothing about still resolves the fallbacks.
+    # An in vitro category has no animal to index, and says so.
+    in_vitro = {n.lower() for n in sc.replicate_index_fields("ENM_0000068_SECTION")}
+    assert "mouse_id" not in in_vitro
+
+    # A category the config knows nothing about still resolves the fallbacks, so a
+    # record is never read wrongly just because the config has not caught up.
     assert "MOUSE_ID" in bmd_module._replicate_axis_names("NO_SUCH_SECTION")
     assert "WELL" in bmd_module._replicate_axis_names(None)

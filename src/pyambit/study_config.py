@@ -32,13 +32,15 @@ _DOSE_KEYS = {
 _DOSE_TITLES = {"concentration", "dose"}
 
 # Condition keys that index a well, or an individual animal, rather than defining a
-# property. The jToxKit configs carry the in vitro ones - "replicate", "biological
-# replicate", "technical replicate" - and those are read from the JSON per category.
-# The per-animal identifiers are NOT in those configs, which were written for plate
-# data, and they are kept here rather than hand-added to the generated JSON: that
-# file is produced by scripts/export-study-config.mjs in the jToxKit repository, so
-# an edit here would be dropped by the next export. To have them come from the
-# config instead, add the fields upstream and re-run the export.
+# property. Read from the JSON per category: the in vitro categories register
+# "replicate", "biological replicate" and "technical replicate", and the in vivo
+# ones now register "mouse_id", "animal_id" and "subject_id" as well.
+#
+# These literals remain the fallback, not the source. The JSON is generated from
+# the jToxKit configs by scripts/export-study-config.mjs, which lives in that
+# repository, so a registration added here by hand is undone by the next export -
+# the fallback is what keeps a record readable when that happens, and what covers
+# a category the config has never heard of.
 _REPLICATE_INDEX_KEYS = {
     "replicate",
     "replicate_id",

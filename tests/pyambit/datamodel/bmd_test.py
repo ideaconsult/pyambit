@@ -927,3 +927,65 @@ def test_a_control_measured_at_several_times_anchors_each_one():
         profile = bmd_cdf(s, SPEC)
         assert profile.control_route == "annotated"
         assert profile.control == pytest.approx(baselines[s.time], abs=1e-6)
+
+
+def invivo_papp(doses=(6.0, 18.0, 54.0), days=(1.0, 28.0, 90.0), per_group=6):
+    """A per-animal in vivo record, shaped like HARMLESS instillation data.
+
+    Each mouse is dosed once and examined at one timepoint, so a mouse appears in
+    exactly ONE (dose, day) cell and the array built from these records is sparse.
+    The dose is a mass in ug -- a lung burden, not a concentration -- and there is
+    no NUMBER_OF_REPLICATES condition: the replication IS the several animals.
+    """
+    effects = []
+    mouse = 0
+    for day in days:
+        for dose in doses:
+            for _ in range(per_group):
+                mouse += 1
+                effects.append(
+                    mb.EffectRecord(
+                        endpoint="ALVEOLAR_NEUTROPHILS_NUMBER_IN_BALF",
+                        endpointtype="RAW_DATA",
+                        result=mb.EffectResult(loValue=1000.0 * dose, unit="cells"),
+                        conditions={
+                            "DOSE": mb.Value(loValue=float(dose), unit="ug"),
+                            "E.EXPOSURE_TIME": mb.Value(loValue=float(day), unit="day"),
+                            "MOUSE_ID": str(float(mouse)),
+                        },
+                    )
+                )
+    return mb.ProtocolApplication(
+        protocol=mb.Protocol(
+            topcategory="TOX",
+            category=mb.EndpointCategory(
+                code="TO_ACUTE_PULMONARY_INSTILLATION_SECTION"
+            ),
+        ),
+        effects=effects,
+        parameters={"E.cell_type": "BAL", "E.EXPOSURE_ROUTE": "Intratracheal instillation"},
+    )
+
+
+def test_each_animal_is_a_replicate_not_a_dose_series():
+    """An in vivo record yields series at all, and the mice are its replicates.
+
+    Before per-animal identifiers were replicate axes, MOUSE_ID was iterated as a
+    property boundary. Each mouse then became a 'series' holding the single dose it
+    was given, every one of them fell under the two-point minimum, and the record
+    produced NO series whatsoever -- a silent empty result, not a wrong number.
+    """
+    series = series_from_protocol_application(invivo_papp(), substance="NRCWE-001")
+
+    # One property per exposure time, not one per mouse.
+    assert len(series) == 3
+    assert sorted(s.time for s in series) == [24.0, 672.0, 2160.0]
+
+    for one in series:
+        # Three doses, six animals at each, gathered at their own concentration.
+        assert one.n_observations == 18
+        assert sorted(set(one.concentration)) == [6.0, 18.0, 54.0]
+        assert one.concentration_unit == "ug"
+        assert "MOUSE_ID" not in str(one.key)
+        assert one.key.conditions == ()
+        assert one.key.cell_type == "BAL"

@@ -106,7 +106,8 @@ CELL_TYPE_PARAMETERS = ("E.cell_type", "E.CELL_TYPE", "E.Cell_Type", "cell_type"
 # Conditions holding *how many* wells are behind a pre-aggregated row.
 REPLICATE_COUNT_KEYS = ("NUMBER_OF_REPLICATES", "REPLICATES", "N_REPLICATES")
 
-# Conditions that index a well rather than define a property.
+# Conditions that index a well, or an individual animal, rather than define a
+# property.
 #
 # A per-well replicate index is a real array dimension, and rightly so: the array is
 # the faithful record of what was measured, and NeXus needs that dimension to write
@@ -128,6 +129,20 @@ REPLICATE_INDEX_KEYS = (
     "EXPERIMENT",
     "BIOLOGICAL_REPLICATE",
     "TECHNICAL_REPLICATE",
+    # An individual animal is the in vivo counterpart of a well: the mice dosed
+    # alike at one timepoint are repeated measurements of that one point, not
+    # one dose series each. Without these an in vivo record yields NO series at
+    # all rather than a wrong one, because the per-animal axis is iterated as a
+    # property boundary and each mouse is then a curve with a single finite
+    # dose, which the two-point minimum in the caller discards. Mass-dosed
+    # instillation records in TO_ACUTE_PULMONARY_INSTILLATION_SECTION carry
+    # MOUSE_ID this way.
+    "MOUSE_ID",
+    "RAT_ID",
+    "ANIMAL_ID",
+    "ANIMAL_NO",
+    "SUBJECT_ID",
+    "SUBJECT",
 )
 
 CONTROL_KEYS = ("material", "MATERIAL", "treatment_condition", "treatment")

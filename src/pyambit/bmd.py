@@ -440,6 +440,21 @@ def _dose_axis_names(category: str | None) -> tuple[str, ...]:
     return tuple({*(c.upper() for c in configured), *DOSE_KEYS})
 
 
+def _replicate_axis_names(category: str | None) -> tuple[str, ...]:
+    """Condition names that index a replicate, per endpoint category.
+
+    Same arrangement as the dose axis: ``study_config`` is the curated source,
+    shared with the jToxKit viewer, and the literals below are the fallback for a
+    category with no config entry - or for a per-animal identifier, which the
+    configs do not carry because they were written for plate data.
+    """
+    try:
+        configured = tuple(sc.replicate_index_fields(category) or ())
+    except Exception:
+        configured = ()
+    return tuple({*(c.upper() for c in configured), *REPLICATE_INDEX_KEYS})
+
+
 def _control_key_names(category: str | None) -> tuple[str, ...]:
     try:
         configured = sc.control_field(category)
@@ -519,12 +534,15 @@ def _array_time_hours(array, axes_names, parameters) -> float | None:
     return None
 
 
-def _is_replicate_axis(name: str) -> bool:
+def _is_replicate_axis(name: str, replicate_names: Sequence[str] = ()) -> bool:
     upper = str(name).upper()
-    return any(upper == k or upper.startswith(k) for k in REPLICATE_INDEX_KEYS)
+    names = replicate_names or REPLICATE_INDEX_KEYS
+    return any(upper == k or upper.startswith(k) for k in names)
 
 
-def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
+def _slice_along_dose(
+    signal, errors, conc, reps, axis_order, dose_axis, axes, replicate_names=()
+):
     """Read an N-d signal as a set of 1-d dose series.
 
     Read-only. Every operation below is a transpose, a reshape or a tile, all of
@@ -564,7 +582,7 @@ def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
     replicate_positions = [
         i
         for i, name in enumerate(axis_order)
-        if i != dose_position and _is_replicate_axis(name)
+        if i != dose_position and _is_replicate_axis(name, replicate_names)
     ]
 
     time_names = {k.upper() for k in TIME_KEYS}
@@ -676,6 +694,7 @@ def series_from_protocol_application(
 
     dose_names = _dose_axis_names(category_code)
     control_names = _control_key_names(category_code)
+    replicate_names = _replicate_axis_names(category_code)
 
     parameters = dict(getattr(papp, "parameters", None) or {})
     method_name = _first_key(parameters, METHOD_PARAMETERS)
@@ -827,6 +846,7 @@ def series_from_protocol_application(
             list(axes.keys()),
             dose_axis,
             axes,
+            replicate_names,
         )
 
         response_unit = getattr(array.signal, "unit", None)

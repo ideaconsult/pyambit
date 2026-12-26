@@ -31,6 +31,43 @@ _DOSE_KEYS = {
 }
 _DOSE_TITLES = {"concentration", "dose"}
 
+# Condition keys that index a well, or an individual animal, rather than defining a
+# property. Read from the JSON per category: the in vitro categories register
+# "replicate", "biological replicate" and "technical replicate", and the in vivo
+# ones now register "mouse_id", "animal_id" and "subject_id" as well.
+#
+# These literals remain the fallback, not the source. The JSON is generated from
+# the jToxKit configs by scripts/export-study-config.mjs, which lives in that
+# repository, so a registration added here by hand is undone by the next export -
+# the fallback is what keeps a record readable when that happens, and what covers
+# a category the config has never heard of.
+_REPLICATE_INDEX_KEYS = {
+    "replicate",
+    "replicate_id",
+    "rep",
+    "well",
+    "well_id",
+    "plate_well",
+    "experiment",
+    "biological replicate",
+    "technical replicate",
+    "mouse_id",
+    "rat_id",
+    "animal_id",
+    "animal_no",
+    "subject_id",
+    "subject",
+}
+_REPLICATE_INDEX_TITLES = {
+    "replicate",
+    "biological replicate",
+    "technical replicate",
+    "animal",
+    "animal id",
+    "mouse id",
+    "subject",
+}
+
 # Condition keys recognised as the control–treatment designation, in preference order.
 # `material` (title "Treatment") is the field that actually carries Positive/Negative/none
 # in real eNanoMapper data; `treatment_condition` is the older/alternate slot.
@@ -100,6 +137,31 @@ def dose_condition_fields(category: Optional[str] = None) -> List[str]:
         else:
             alternates.append(key)
     return primary + alternates
+
+
+def replicate_index_fields(category: Optional[str] = None) -> List[str]:
+    """Condition keys that index a replicate rather than define a property.
+
+    A well and an animal are read the same way for a dose-response: the three wells
+    at one concentration, and the six mice dosed alike at one timepoint, are
+    repeated measurements of that one point, not separate properties. Which keys
+    those are is per category, because the config declares a category's conditions;
+    a key is recognised by its own name or by its title.
+
+    Returns the keys declared for the category. The caller is expected to union
+    this with its own fallbacks, as it does for the dose axis: a category absent
+    from the config, or a record using a name the configs never had, must still be
+    read correctly.
+    """
+    conditions = _section(category, "conditions")
+    found: List[str] = []
+    for key, field in conditions.items():
+        klow = str(key).strip().lower()
+        if klow in _REPLICATE_INDEX_KEYS or _title(field or {}) in (
+            _REPLICATE_INDEX_TITLES
+        ):
+            found.append(key)
+    return found
 
 
 def control_field(category: Optional[str] = None) -> Optional[str]:

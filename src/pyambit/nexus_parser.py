@@ -297,16 +297,42 @@ class Nexus2Ambit:
             # rule, so parsing many files of one investigation is stable.
             self.investigations.setdefault(investigation.uuid, investigation)
 
+    def _study_entries(self, group, depth: int = 0):
+        """The study entries under `group`, however deeply to_nexus nested them.
+
+        ``to_nexus(papp, nx_root, hierarchy=True)`` does not write the entry as a
+        root child at all: it creates ``<TOPCATEGORY>/<CATEGORY_CODE>`` groups and
+        writes the entry inside them (nexus_writer.py:146-155). Iterating only the
+        root children therefore handed `parse_entry` a bare NXgroup holding
+        category groups, which fails on the missing "definition" field -- so every
+        file written with hierarchy=True was unreadable, although the writer
+        supports the option. Both layouts are read here.
+
+        A study entry is recognised by the "definition" field that every
+        ProtocolApplication carries (to_nexus writes it unconditionally) and that no
+        container group has -- the same test the comment below already relied on.
+        The depth limit is the two levels the writer can create; it stops a
+        malformed file from recursing without end.
+        """
+        for entry_name, entry in group.items():
+            # "substance" and "investigation" are shared top-level groups
+            # written once and linked from real study entries (see
+            # nexus_writer.to_nexus), not study entries themselves -- neither
+            # has a "definition" field, so parse_entry would fail on them.
+            if entry_name in ("substance", "investigation"):
+                continue
+            if not isinstance(entry, nx.NXgroup):
+                continue
+            if "definition" in entry:
+                yield entry
+            elif depth < 2:
+                yield from self._study_entries(entry, depth + 1)
+
     def parse_studies(self, nxroot: nx.NXroot, relative_path: str):
-        # "substance" and "investigation" are shared top-level groups
-        # written once and linked from real study entries (see
-        # nexus_writer.to_nexus), not study entries themselves -- neither
-        # has a "definition" field, so parse_entry would fail on them.
-        for entry_name, entry in nxroot.items():
-            if entry_name not in ("substance", "investigation"):
-                papp: ProtocolApplication = self.parse_entry(entry, relative_path)
-                if papp.owner.substance.uuid in self.substances:
-                    self.substances[papp.owner.substance.uuid].study.append(papp)
+        for entry in self._study_entries(nxroot):
+            papp: ProtocolApplication = self.parse_entry(entry, relative_path)
+            if papp.owner.substance.uuid in self.substances:
+                self.substances[papp.owner.substance.uuid].study.append(papp)
 
     def parse(self, nxroot: nx.NXroot, relative_path: str):
         # Both shared top-level groups are read BEFORE the study entries,

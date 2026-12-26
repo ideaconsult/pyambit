@@ -784,3 +784,245 @@ def test_vector_is_a_pure_function_of_the_record():
     first = bmd_vector(consolidate_providers(grouped, SPEC), SPEC)
     second = bmd_vector(consolidate_providers(grouped, SPEC), SPEC)
     assert np.array_equal(first, second)  # the spec fixes the seed
+
+
+# --- a multi-valued exposure-time axis -------------------------------------
+#
+# toxfairy writes one EffectArray per (material, cell, endpoint) with exposure
+# time as an AXIS, not one array per timepoint: a HARMLESS HTS signal is
+# (8 concentrations, 3 times, 4 replicates). _slice_along_dose used to exclude
+# every time axis from the axes it iterates, on the comment that time had been
+# checked single-valued -- it had not, so the timepoints collapsed into
+# repeated observations at the same concentration and one array gave a single
+# series of 96 observations with hours=None.
+
+TIME_HOURS = np.array([6.0, 24.0, 72.0])
+# Potency rises with exposure: a pooled fit would land between these.
+EC50_BY_TIME = {6.0: 100.0, 24.0: 12.0, 72.0: 3.0}
+
+
+def _hts_array(
+    times=TIME_HOURS,
+    conc=CONC,
+    n_rep=4,
+    endpoint="CTG",
+    seed=11,
+    noise=1.0,
+):
+    """An (n_conc, n_time, n_rep) EffectArray, shaped like toxfairy's output."""
+    rng = np.random.default_rng(seed)
+    signal = np.empty((conc.size, times.size, n_rep), dtype=float)
+    for j, t in enumerate(times):
+        clean = viability(conc, EC50_BY_TIME[float(t)])
+        for k in range(n_rep):
+            signal[:, j, k] = clean + rng.normal(0, noise, size=conc.size)
+    return mb.EffectArray(
+        endpoint=endpoint,
+        endpointtype="NORMALIZED",
+        signal=mb.ValueArray(values=signal, unit="%"),
+        axes={
+            "CONCENTRATION": mb.ValueArray(values=conc, unit="ug/mL"),
+            "E.EXPOSURE_TIME": mb.ValueArray(values=times, unit="h"),
+            "REPLICATE": mb.ValueArray(values=np.arange(1.0, n_rep + 1)),
+        },
+        conditions={},
+    )
+
+
+def _hts_papp(effects):
+    return mb.ProtocolApplication(
+        protocol=mb.Protocol(
+            topcategory="TOX",
+            category=mb.EndpointCategory(code="ENM_0000068_SECTION"),
+        ),
+        effects=effects,
+        owner=mb.SampleLink(
+            substance=mb.Sample(uuid="S1"),
+            company=mb.Company(uuid="Misvik", name="Misvik"),
+        ),
+        parameters={"E.method": "HTS", "E.cell_type": "A549"},
+    )
+
+
+def test_a_multi_valued_time_axis_gives_one_series_per_timepoint():
+    """Three exposure times are three properties, not twelve replicates."""
+    n_rep = 4
+    series = series_from_protocol_application(
+        _hts_papp([_hts_array(n_rep=n_rep)]), substance="MAT1"
+    )
+
+    assert len(series) == 3, "the exposure times were pooled into one series"
+    assert sorted(s.time for s in series) == [6.0, 24.0, 72.0]
+    for s in series:
+        # 8 concentrations x 4 replicates, NOT 8 x 3 x 4 pooled together
+        assert s.n_observations == CONC.size * n_rep
+        assert np.unique(s.concentration).size == CONC.size
+        # the key has to carry it too, or consolidate_providers would merge
+        # the timepoints back together downstream
+        assert s.key.hours == s.time
+
+
+def test_each_timepoint_keeps_its_own_potency():
+    """The split has to separate the DATA, not just label it.
+
+    Pooling 6 h with 72 h averages a weak response into a strong one; the three
+    benchmark concentrations must come out ordered by their own EC50s.
+    """
+    series = sorted(
+        series_from_protocol_application(_hts_papp([_hts_array()]), substance="MAT1"),
+        key=lambda s: s.time,
+    )
+    bmds = [bmd_cdf(s, SPEC).bmd[0] for s in series]
+    assert all(np.isfinite(bmds)), bmds
+    # EC50 100 -> 12 -> 3 ug/mL, so the benchmark concentration falls with time
+    assert bmds[0] > bmds[1] > bmds[2], dict(zip([6.0, 24.0, 72.0], bmds))
+
+
+def test_a_single_valued_time_axis_still_collapses():
+    """One timepoint stays one series -- _array_time_hours already keys it."""
+    series = series_from_protocol_application(
+        _hts_papp([_hts_array(times=np.array([24.0]))]), substance="MAT1"
+    )
+    assert len(series) == 1
+    assert series[0].time == 24.0
+    assert series[0].n_observations == CONC.size * 4
+
+
+def test_a_control_measured_at_several_times_anchors_each_one():
+    """The 72 h control is not a measurement of the 6 h baseline.
+
+    Controls are keyed (endpoint, hours), so a control array with its own time
+    axis has to contribute one baseline per timepoint; pooling them would hand
+    every series the mean of all three.
+    """
+    n_rep = 4
+    dosed = CONC[1:]  # no zero dose, so an unanchored fit would fall back
+    baselines = {6.0: 100.0, 24.0: 90.0, 72.0: 80.0}
+    control_signal = np.empty((1, TIME_HOURS.size, n_rep), dtype=float)
+    for j, t in enumerate(TIME_HOURS):
+        control_signal[0, j, :] = baselines[float(t)]
+
+    control = mb.EffectArray(
+        endpoint="CTG",
+        endpointtype="NORMALIZED",
+        signal=mb.ValueArray(values=control_signal, unit="%"),
+        axes={
+            "CONCENTRATION": mb.ValueArray(values=np.array([0.0]), unit="ug/mL"),
+            "E.EXPOSURE_TIME": mb.ValueArray(values=TIME_HOURS, unit="h"),
+            "REPLICATE": mb.ValueArray(values=np.arange(1.0, n_rep + 1)),
+        },
+        conditions={"material": "Negative control"},
+    )
+    treated = _hts_array(conc=dosed, n_rep=n_rep)
+    treated.conditions = {"material": "NM-101"}
+
+    series = sorted(
+        series_from_protocol_application(
+            _hts_papp([control, treated]), substance="MAT1"
+        ),
+        key=lambda s: s.time,
+    )
+    assert len(series) == 3
+    for s in series:
+        profile = bmd_cdf(s, SPEC)
+        assert profile.control_route == "annotated"
+        assert profile.control == pytest.approx(baselines[s.time], abs=1e-6)
+
+
+def invivo_papp(doses=(6.0, 18.0, 54.0), days=(1.0, 28.0, 90.0), per_group=6):
+    """A per-animal in vivo record, shaped like HARMLESS instillation data.
+
+    Each mouse is dosed once and examined at one timepoint, so a mouse appears in
+    exactly ONE (dose, day) cell and the array built from these records is sparse.
+    The dose is a mass in ug -- a lung burden, not a concentration -- and there is
+    no NUMBER_OF_REPLICATES condition: the replication IS the several animals.
+    """
+    effects = []
+    mouse = 0
+    for day in days:
+        for dose in doses:
+            for _ in range(per_group):
+                mouse += 1
+                effects.append(
+                    mb.EffectRecord(
+                        endpoint="ALVEOLAR_NEUTROPHILS_NUMBER_IN_BALF",
+                        endpointtype="RAW_DATA",
+                        result=mb.EffectResult(loValue=1000.0 * dose, unit="cells"),
+                        conditions={
+                            "DOSE": mb.Value(loValue=float(dose), unit="ug"),
+                            "E.EXPOSURE_TIME": mb.Value(loValue=float(day), unit="day"),
+                            "MOUSE_ID": str(float(mouse)),
+                        },
+                    )
+                )
+    return mb.ProtocolApplication(
+        protocol=mb.Protocol(
+            topcategory="TOX",
+            category=mb.EndpointCategory(
+                code="TO_ACUTE_PULMONARY_INSTILLATION_SECTION"
+            ),
+        ),
+        effects=effects,
+        parameters={"E.cell_type": "BAL", "E.EXPOSURE_ROUTE": "Intratracheal instillation"},
+    )
+
+
+def test_each_animal_is_a_replicate_not_a_dose_series():
+    """An in vivo record yields series at all, and the mice are its replicates.
+
+    Before per-animal identifiers were replicate axes, MOUSE_ID was iterated as a
+    property boundary. Each mouse then became a 'series' holding the single dose it
+    was given, every one of them fell under the two-point minimum, and the record
+    produced NO series whatsoever -- a silent empty result, not a wrong number.
+    """
+    series = series_from_protocol_application(invivo_papp(), substance="NRCWE-001")
+
+    # One property per exposure time, not one per mouse.
+    assert len(series) == 3
+    assert sorted(s.time for s in series) == [24.0, 672.0, 2160.0]
+
+    for one in series:
+        # Three doses, six animals at each, gathered at their own concentration.
+        assert one.n_observations == 18
+        assert sorted(set(one.concentration)) == [6.0, 18.0, 54.0]
+        assert one.concentration_unit == "ug"
+        assert "MOUSE_ID" not in str(one.key)
+        assert one.key.conditions == ()
+        assert one.key.cell_type == "BAL"
+
+
+def test_replicate_axes_come_from_the_config_then_the_fallbacks():
+    """The curated config names the wells; pyambit names the animals.
+
+    The dose axis, the control, the cell type, the exposure time and the method are
+    all resolved through ``study_config``; the replicate axis is resolved the same
+    way. The in vivo categories register the per-animal identifiers, the in vitro
+    ones do not, and the literal fallbacks cover a category that registers neither
+    - which is also what keeps a hand edit to the generated JSON from being load
+    bearing.
+    """
+    import pyambit.bmd as bmd_module
+    import pyambit.study_config as sc
+
+    category = "TO_ACUTE_PULMONARY_INSTILLATION_SECTION"
+    configured = {name.lower() for name in sc.replicate_index_fields(category)}
+    # Declared by the config for this category, and therefore not hardcoded here.
+    assert "replicate" in configured
+    assert "biological replicate" in configured
+    assert "technical replicate" in configured
+    # An in vivo category registers the animal as a replicate index too.
+    assert "mouse_id" in configured
+
+    resolved = bmd_module._replicate_axis_names(category)
+    assert "REPLICATE" in resolved
+    assert "BIOLOGICAL REPLICATE" in resolved
+    assert "MOUSE_ID" in resolved
+
+    # An in vitro category has no animal to index, and says so.
+    in_vitro = {n.lower() for n in sc.replicate_index_fields("ENM_0000068_SECTION")}
+    assert "mouse_id" not in in_vitro
+
+    # A category the config knows nothing about still resolves the fallbacks, so a
+    # record is never read wrongly just because the config has not caught up.
+    assert "MOUSE_ID" in bmd_module._replicate_axis_names("NO_SUCH_SECTION")
+    assert "WELL" in bmd_module._replicate_axis_names(None)

@@ -106,7 +106,8 @@ CELL_TYPE_PARAMETERS = ("E.cell_type", "E.CELL_TYPE", "E.Cell_Type", "cell_type"
 # Conditions holding *how many* wells are behind a pre-aggregated row.
 REPLICATE_COUNT_KEYS = ("NUMBER_OF_REPLICATES", "REPLICATES", "N_REPLICATES")
 
-# Conditions that index a well rather than define a property.
+# Conditions that index a well, or an individual animal, rather than define a
+# property.
 #
 # A per-well replicate index is a real array dimension, and rightly so: the array is
 # the faithful record of what was measured, and NeXus needs that dimension to write
@@ -128,6 +129,20 @@ REPLICATE_INDEX_KEYS = (
     "EXPERIMENT",
     "BIOLOGICAL_REPLICATE",
     "TECHNICAL_REPLICATE",
+    # An individual animal is the in vivo counterpart of a well: the mice dosed
+    # alike at one timepoint are repeated measurements of that one point, not
+    # one dose series each. Without these an in vivo record yields NO series at
+    # all rather than a wrong one, because the per-animal axis is iterated as a
+    # property boundary and each mouse is then a curve with a single finite
+    # dose, which the two-point minimum in the caller discards. Mass-dosed
+    # instillation records in TO_ACUTE_PULMONARY_INSTILLATION_SECTION carry
+    # MOUSE_ID this way.
+    "MOUSE_ID",
+    "RAT_ID",
+    "ANIMAL_ID",
+    "ANIMAL_NO",
+    "SUBJECT_ID",
+    "SUBJECT",
 )
 
 CONTROL_KEYS = ("material", "MATERIAL", "treatment_condition", "treatment")
@@ -425,6 +440,21 @@ def _dose_axis_names(category: str | None) -> tuple[str, ...]:
     return tuple({*(c.upper() for c in configured), *DOSE_KEYS})
 
 
+def _replicate_axis_names(category: str | None) -> tuple[str, ...]:
+    """Condition names that index a replicate, per endpoint category.
+
+    Same arrangement as the dose axis: ``study_config`` is the curated source,
+    shared with the jToxKit viewer, and the literals below are the fallback for a
+    category with no config entry - or for a per-animal identifier, which the
+    configs do not carry because they were written for plate data.
+    """
+    try:
+        configured = tuple(sc.replicate_index_fields(category) or ())
+    except Exception:
+        configured = ()
+    return tuple({*(c.upper() for c in configured), *REPLICATE_INDEX_KEYS})
+
+
 def _control_key_names(category: str | None) -> tuple[str, ...]:
     try:
         configured = sc.control_field(category)
@@ -504,12 +534,15 @@ def _array_time_hours(array, axes_names, parameters) -> float | None:
     return None
 
 
-def _is_replicate_axis(name: str) -> bool:
+def _is_replicate_axis(name: str, replicate_names: Sequence[str] = ()) -> bool:
     upper = str(name).upper()
-    return any(upper == k or upper.startswith(k) for k in REPLICATE_INDEX_KEYS)
+    names = replicate_names or REPLICATE_INDEX_KEYS
+    return any(upper == k or upper.startswith(k) for k in names)
 
 
-def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
+def _slice_along_dose(
+    signal, errors, conc, reps, axis_order, dose_axis, axes, replicate_names=()
+):
     """Read an N-d signal as a set of 1-d dose series.
 
     Read-only. Every operation below is a transpose, a reshape or a tile, all of
@@ -528,7 +561,9 @@ def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
     ``reps`` is the replicate count per dose position, carried through the same
     tiling as the concentration so it stays aligned with the observations.
 
-    Returns ``[(concentration, response, error, replicates, labels), ...]``.
+    Returns ``[(concentration, response, error, replicates, labels, hours), ...]``,
+    where ``hours`` is the exposure time of that slice when it came from a
+    multi-valued time axis, and ``None`` when the caller must supply it.
     """
     if signal.ndim <= 1:
         flat = signal.ravel()
@@ -539,6 +574,7 @@ def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
                 None if errors is None else errors.ravel(),
                 reps[: flat.size],
                 (),
+                None,
             )
         ]
 
@@ -546,38 +582,54 @@ def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
     replicate_positions = [
         i
         for i, name in enumerate(axis_order)
-        if i != dose_position and _is_replicate_axis(name)
+        if i != dose_position and _is_replicate_axis(name, replicate_names)
     ]
-    # A time axis is already carried in PropertyKey.hours; do not also label it.
-    other_positions = [
+
+    time_names = {k.upper() for k in TIME_KEYS}
+
+    def _is_time_axis(name: str) -> bool:
+        return str(name).upper() in time_names
+
+    def _n_distinct(name: str) -> int:
+        # `values or []` would ask a numpy array for its truth value.
+        raw = getattr(axes[name], "values", None)
+        if raw is None:
+            return 0
+        values = np.asarray(raw).ravel()
+        return int(np.unique(values).size) if values.size else 0
+
+    # A time axis carrying MORE THAN ONE value is a property boundary, not a
+    # repeat. The earlier code excluded every time axis from the iterated axes
+    # on the assumption that it had been checked single-valued -- but
+    # _array_time_hours only *reports* None for a multi-valued one, it does not
+    # reject the array, so the axis fell through to the collapse branch and the
+    # timepoints became repeated observations at the same concentration. On a
+    # HARMLESS HTS array that merged 6 h, 24 h and 72 h: an (8, 3, 4) signal
+    # became one series of 96 observations over 8 concentrations with
+    # hours=None, where it is three series of 32. A benchmark concentration at
+    # 6 h and one at 72 h are different numbers, which is the whole reason
+    # exposure time is part of PropertyKey.
+    split_positions = [
         i
         for i, name in enumerate(axis_order)
         if i != dose_position
         and i not in replicate_positions
-        and name.upper() not in {k.upper() for k in TIME_KEYS}
+        and (not _is_time_axis(name) or _n_distinct(name) > 1)
     ]
-    time_positions = [
+    # Single-valued time axes still collapse: their one value is already on the
+    # key via _array_time_hours, so iterating them would add nothing.
+    collapse_positions = [
         i
         for i in range(len(axis_order))
         if i != dose_position
         and i not in replicate_positions
-        and i not in other_positions
+        and i not in split_positions
     ]
 
-    permuted = np.transpose(
-        signal, other_positions + time_positions + replicate_positions + [dose_position]
-    )
-    permuted_err = (
-        None
-        if errors is None
-        else np.transpose(
-            errors,
-            other_positions + time_positions + replicate_positions + [dose_position],
-        )
-    )
-    n_other = len(other_positions)
-    # Time axes are single-valued here (checked by _array_time_hours); collapse them.
-    lead = permuted.shape[:n_other]
+    order = split_positions + collapse_positions + replicate_positions + [dose_position]
+    permuted = np.transpose(signal, order)
+    permuted_err = None if errors is None else np.transpose(errors, order)
+    lead = permuted.shape[: len(split_positions)]
 
     out = []
     for idx in np.ndindex(*lead) if lead else [()]:
@@ -591,12 +643,21 @@ def _slice_along_dose(signal, errors, conc, reps, axis_order, dose_axis, axes):
             err = None
         else:
             err = permuted_err[idx].reshape(-1, n_dose).reshape(-1)
+        # A time axis goes to PropertyKey.hours, every other split axis to a
+        # label; labelling time as well would duplicate it in the key.
         labels = tuple(
             f"{axis_order[pos]}="
             f"{np.asarray(axes[axis_order[pos]].values).ravel()[i]}"
-            for pos, i in zip(other_positions, idx)
+            for pos, i in zip(split_positions, idx)
+            if not _is_time_axis(axis_order[pos])
         )
-        out.append((repeated, values, err, repeated_reps, labels))
+        hours = None
+        for pos, i in zip(split_positions, idx):
+            name = axis_order[pos]
+            if _is_time_axis(name):
+                value = np.asarray(axes[name].values).ravel()[i]
+                hours = _hours(float(value), getattr(axes[name], "unit", None))
+        out.append((repeated, values, err, repeated_reps, labels, hours))
     return out
 
 
@@ -633,6 +694,7 @@ def series_from_protocol_application(
 
     dose_names = _dose_axis_names(category_code)
     control_names = _control_key_names(category_code)
+    replicate_names = _replicate_axis_names(category_code)
 
     parameters = dict(getattr(papp, "parameters", None) or {})
     method_name = _first_key(parameters, METHOD_PARAMETERS)
@@ -715,12 +777,43 @@ def series_from_protocol_application(
     for entry in candidates:
         array, dose_axis, _conditions, _cname, role, endpoint, hours = entry
         if role in ("negative", "solvent", "blank", "control"):
-            values = np.asarray(array.signal.values, dtype=float).ravel()
-            values = values[np.isfinite(values)]
-            if values.size:
-                controls.setdefault((endpoint, hours), []).append(
-                    float(np.mean(values))
+            signal_all = np.asarray(array.signal.values, dtype=float)
+            control_axes = getattr(array, "axes", None) or {}
+            time_name = _pick_axis(control_axes, TIME_KEYS)
+            per_time: list[tuple[float | None, float]] = []
+            # A control measured at several exposure times gives one baseline
+            # PER TIME, for the same reason the treatments are split: the
+            # 72 h control is not a measurement of the 6 h baseline. Pooling
+            # them would hand every series the mean of all timepoints.
+            if time_name is not None and signal_all.ndim > 1:
+                raw_time = getattr(control_axes[time_name], "values", None)
+                time_values = (
+                    np.asarray([]) if raw_time is None else np.asarray(raw_time).ravel()
                 )
+                if time_values.size and np.unique(time_values).size > 1:
+                    unit = getattr(control_axes[time_name], "unit", None)
+                    position = list(control_axes.keys()).index(time_name)
+                    moved = np.moveaxis(signal_all, position, 0)
+                    for index, time_value in enumerate(time_values):
+                        block = moved[index].ravel()
+                        block = block[np.isfinite(block)]
+                        if block.size:
+                            per_time.append(
+                                (
+                                    _hours(float(time_value), unit),
+                                    float(np.mean(block)),
+                                )
+                            )
+            if per_time:
+                for control_hours, mean in per_time:
+                    controls.setdefault((endpoint, control_hours), []).append(mean)
+            else:
+                values = signal_all.ravel()
+                values = values[np.isfinite(values)]
+                if values.size:
+                    controls.setdefault((endpoint, hours), []).append(
+                        float(np.mean(values))
+                    )
 
     series: list[DoseSeries] = []
     for entry in candidates:
@@ -753,6 +846,7 @@ def series_from_protocol_application(
             list(axes.keys()),
             dose_axis,
             axes,
+            replicate_names,
         )
 
         response_unit = getattr(array.signal, "unit", None)
@@ -762,16 +856,25 @@ def series_from_protocol_application(
             if name in conditions
         )
 
-        control_value, control_route = None, None
-        pooled = controls.get((endpoint, hours))
-        if pooled:
-            control_value = float(np.mean(pooled))
-            control_route = "annotated"
-
-        for conc_obs, values, errs, reps_obs, labels in slices:
+        for conc_obs, values, errs, reps_obs, labels, slice_hours in slices:
+            # A multi-valued time axis names the exposure time of each slice;
+            # fall back to the array/parameter-level value when it does not.
+            obs_hours = hours if slice_hours is None else slice_hours
             finite = np.isfinite(conc_obs) & np.isfinite(values)
             if finite.sum() < 2:
                 continue
+
+            # Resolved per slice, not per array: with one series per exposure
+            # time the control has to be the one measured at THAT time. The
+            # (endpoint, None) fallback covers a control whose own time could
+            # not be resolved, which is better than no anchor at all.
+            control_value, control_route = None, None
+            pooled = controls.get((endpoint, obs_hours))
+            if not pooled:
+                pooled = controls.get((endpoint, None))
+            if pooled:
+                control_value = float(np.mean(pooled))
+                control_route = "annotated"
             key = PropertyKey(
                 substance=substance,
                 topcategory=topcategory,
@@ -784,7 +887,7 @@ def series_from_protocol_application(
                     if getattr(array, "endpointtype", None) is None
                     else str(array.endpointtype)
                 ),
-                hours=hours,
+                hours=obs_hours,
                 concentration_unit=conc_unit,
                 response_unit=(
                     str(response_unit).strip()
@@ -802,7 +905,7 @@ def series_from_protocol_application(
                     replicates=reps_obs[finite],
                     concentration_unit=conc_unit,
                     response_unit=key.response_unit,
-                    time=hours,
+                    time=obs_hours,
                     provider=provider,
                     control_response=control_value,
                     control_route=control_route,

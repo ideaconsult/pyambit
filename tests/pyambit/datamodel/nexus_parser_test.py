@@ -53,7 +53,7 @@ def _papp(year, substance_id="SUBSTANCE-1"):
     )
 
 
-def _roundtrip(year, substance_id="SUBSTANCE-1"):
+def _roundtrip(year, substance_id="SUBSTANCE-1", hierarchy=False):
     substance = SubstanceRecord(
         i5uuid=substance_id,
         name=substance_id,
@@ -65,7 +65,7 @@ def _roundtrip(year, substance_id="SUBSTANCE-1"):
     substance.study = [_papp(year, substance_id=substance_id)]
 
     nxroot = nxtree.NXroot()
-    substance.to_nexus(nxroot)
+    substance.to_nexus(nxroot, hierarchy)
 
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "citation.nxs")
@@ -209,3 +209,26 @@ def test_records_missing_a_condition_are_kept_not_dropped():
         kept.extend(np.asarray(effect.signal.values, dtype=float).ravel().tolist())
     kept = [v for v in kept if not np.isnan(v)]
     assert sorted(kept) == [10.0, 20.0, 98.0, 99.0]
+
+
+@pytest.mark.parametrize("hierarchy", [False, True])
+def test_parse_reads_both_layouts(hierarchy):
+    """A file written with hierarchy=True must read back like a flat one.
+
+    to_nexus(papp, nx_root, hierarchy=True) is a supported option: it creates
+    <TOPCATEGORY>/<CATEGORY_CODE> groups and writes the entry inside them
+    (nexus_writer.py:146-155), so the study entries are not root children.
+    parse_studies iterated only the root children and handed parse_entry the
+    bare category container, which has no "definition" field -- so every file
+    written with the option the writer offers was unreadable. Both layouts
+    now resolve to the same ProtocolApplication.
+    """
+    substances = _roundtrip(2026, hierarchy=hierarchy)
+
+    assert len(substances) == 1
+    studies = substances[0].study
+    assert len(studies) == 1, "the study entry was not found under its category groups"
+    protocol = studies[0].protocol
+    assert protocol.topcategory == "TOX"
+    assert protocol.category.code == "NPO_1339_SECTION"
+    assert studies[0].parameters["E.method"] == "Dose response ELISA"

@@ -4603,6 +4603,15 @@
         },
         "total dose": {
           "visible": true
+        },
+        "mouse_id": {
+          "visible": false
+        },
+        "animal_id": {
+          "visible": false
+        },
+        "subject_id": {
+          "visible": false
         }
       },
       "protocol": {
@@ -4928,6 +4937,15 @@
         },
         "total dose": {
           "visible": true
+        },
+        "mouse_id": {
+          "visible": false
+        },
+        "animal_id": {
+          "visible": false
+        },
+        "subject_id": {
+          "visible": false
         }
       },
       "protocol": {
@@ -6878,6 +6896,15 @@
         },
         "total dose": {
           "visible": true
+        },
+        "mouse_id": {
+          "visible": false
+        },
+        "animal_id": {
+          "visible": false
+        },
+        "subject_id": {
+          "visible": false
         }
       },
       "protocol": {
@@ -7853,6 +7880,15 @@
         },
         "total dose": {
           "visible": true
+        },
+        "mouse_id": {
+          "visible": false
+        },
+        "animal_id": {
+          "visible": false
+        },
+        "subject_id": {
+          "visible": false
         }
       },
       "protocol": {
